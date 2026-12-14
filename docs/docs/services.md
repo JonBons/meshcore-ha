@@ -5,7 +5,7 @@ title: Services
 
 # Services
 
-The integration registers 15 services in the `meshcore` domain. For event fields, see [Events](events.md). For examples, see [Automation](automation.md).
+The integration registers 16 services in the `meshcore` domain. For event fields, see [Events](events.md). For examples, see [Automation](automation.md).
 
 ## Service summary
 
@@ -21,6 +21,7 @@ The integration registers 15 services in the `meshcore` domain. For event fields
 | [`get_discovered_contact`](#get-discovered-contact) | Return one discovered contact | Only | No | Not metered |
 | [`get_channels`](#get-channels) | Return the configured channels | Only | No | Not metered |
 | [`trace`](#trace) | Trace the route to a contact | Only | No | Messages |
+| [`login`](#login) | Log in to a remote node, for example a room server | Only | No | Direct, or Flood when unrouted |
 | [`add_selected_contact`](#contact-services) | Add the selected discovered contact to the companion | None | Yes | Not metered |
 | [`remove_selected_contact`](#contact-services) | Remove the selected contact from the companion | None | Yes | Not metered |
 | [`remove_discovered_contact`](#contact-services) | Remove one discovered contact from Home Assistant | None | No | Not metered |
@@ -49,7 +50,7 @@ With more than one companion, each service selects an entry as follows:
 |---|---|---|
 | `send_message`, `send_channel_message`, `execute_command` | The first connected entry. If no entry is connected, the first loaded entry. | Logs an error and does nothing. No event fires. |
 | `send_ui_message`, `execute_command_ui` | Error `ambiguous_config_entry` | Error `config_entry_not_found` |
-| `get_contacts`, `get_discovered_contact`, `get_channels`, `trace` | The first loaded entry | Error `no_coordinator` |
+| `get_contacts`, `get_discovered_contact`, `get_channels`, `trace`, `login` | The first loaded entry | Error `no_coordinator` |
 | `cleanup_unavailable_contacts`, `cli_console_clear` | All entries | Nothing changes |
 | `clear_discovered_contacts` | The first loaded entry | Logs an error and does nothing |
 | `remove_discovered_contact` | With `pubkey_prefix`: the first loaded entry. Without it: error `ambiguous_config_entry`. | Error `config_entry_not_found` |
@@ -71,6 +72,7 @@ The number of seconds is the time to the next credit of the lane: a maximum of 1
 |---|---|---|
 | `send_message`, `send_channel_message`, `send_ui_message` | Messages | `meshcore_message_send_failed` with `reason: traffic_policy` |
 | `trace` | Messages | None |
+| `login` | Direct, or Flood when the node has no known route | None |
 | `execute_command`, `execute_command_ui` | Depends on the command. See [CLI Command Reference: Traffic policy](cli-commands.md#traffic-policy). | None. The CLI Console does not record the command. |
 
 The error stops the automation. To continue, set `continue_on_error: true` on the action. See [Automation](automation.md#continue-when-the-traffic-policy-refuses-a-send).
@@ -362,6 +364,54 @@ On a failure, the response is `{"trace": null, "error": "<code>"}`. Only a traff
 | `no_response`, or a library reason such as `no_event_received` | The companion did not answer the trace send | |
 | `await_failed` | An exception occurred during the wait | |
 | `timeout` | No trace reply in the wait time | `round_trip_ms` |
+
+### Login
+
+Logs in to a remote node. A room server only sends its stored posts to clients that have logged in, so this is how the chat panel syncs a room: the companion replays everything posted since its last sync, then new posts arrive as messages as they are posted. On a repeater or sensor node, the login refreshes the authenticated status reads.
+
+| Field | Type | Required | Default | Description |
+|---|---|---|---|---|
+| `pubkey_prefix` | string | Yes | | The start of the public key. Use 6 or more characters so that only one contact matches. |
+| `password` | string | No | Empty | The node's password. Leave it empty when the node allows this companion by its access control list. |
+
+```yaml
+action: meshcore.login
+data:
+  pubkey_prefix: "def456abc012"
+response_variable: result
+```
+
+```json
+{"success": true, "contact": {"pubkey_prefix": "def456abc012", "adv_name": "Town Square", "type": 3, "node_type_str": "Room Server"}, "acl_permissions": 2, "role": "read_write"}
+```
+
+When the node's firmware sends its access-control role, the response also carries `acl_permissions` and `role`:
+
+| `role` | `acl_permissions` bits | Can post to the room |
+|---|---|---|
+| `guest` | `0` | No. Read only. |
+| `read_only` | `1` | No. Read only. |
+| `read_write` | `2` | Yes. This is the role a matching guest password grants. |
+| `admin` | `3` | Yes, and may issue remote CLI commands. |
+
+Older firmware omits both fields. A room server only accepts posts from a client whose role is not guest or read-only.
+
+On a refused or unanswered login the response is `{"success": false, "reason": "<code>", "contact": {...}}`. Only a traffic policy refusal raises an error.
+
+| `reason` | Cause |
+|---|---|
+| `no_coordinator` | No entry is loaded, or `entry_id` is not found |
+| `not_connected` | The companion is not connected |
+| `contact_not_found` | No contact matches the prefix |
+| `contact_not_on_device` | The contact is not on the companion |
+| `request_failed` | An exception occurred when the integration sent the login |
+| `login_failed` | The node refused the password or did not answer |
+
+- The contact must be on the companion. A discovered-only contact returns `contact_not_on_device`.
+- When `password` is omitted, the password stored for a tracked repeater with the same public key is reused. That is how the chat panel's **Sync room** authenticates a password-protected room without holding the password itself.
+- A wrong password and a silent node both return `login_failed`; the firmware does not distinguish them.
+- Prefer an access control list entry over a password in a service call, because Home Assistant may record service call data in its logbook and diagnostics.
+- Under Governed, the login takes one credit from the direct lane, or from the flood lane when the node has no known route.
 
 ## Contact services
 

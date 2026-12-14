@@ -673,6 +673,12 @@
       "rx_airtime_utilization": {
         "name": "RX Airtime Utilization"
       },
+      "n_posted": {
+        "name": "Room Posts Stored"
+      },
+      "n_post_push": {
+        "name": "Room Post Pushes"
+      },
       "direct_dups_rate": {
         "name": "Direct Duplicates Rate"
       },

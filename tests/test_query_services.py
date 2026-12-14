@@ -38,6 +38,7 @@ class _ET:
     MSG_SENT = "msg_sent"
     CONTACTS = "contacts"
     ACK = "ack"
+    LOGIN_SUCCESS = "login_success"
 
 _mc_events = sys.modules.get("meshcore.events")
 if _mc_events is not None:
@@ -88,6 +89,7 @@ class _FakeSession:
         self.commands = commands
         self.contacts = contacts or {}
         self.connected = True
+        self.login_calls = []
         self.__dict__.update(attributes)
 
     def subscribe(self, event_type, handler, *, attribute_filters=None):
@@ -112,6 +114,11 @@ class _FakeSession:
         return next(
             (c for c in self.contacts.values() if c.get("adv_name") == name), None
         )
+
+    async def login(self, contact, password, **kwargs):
+        """Return the scripted login result: an event for success, None for a refusal."""
+        self.login_calls.append((contact, password))
+        return self.events.get(_ET.LOGIN_SUCCESS)
 
     def transaction(self):
         """Stand in for the exchange-lock transaction, which owns no state here."""
@@ -145,6 +152,7 @@ def _build_coordinator(
     path_send_exc=None,          # commands.send side_effect exception
     path_response_event=None,    # dispatcher.wait_for_event(PATH_RESPONSE) return
     self_info=None,              # api.self_info dict (for trace effective_timeout calc)
+    login_event=None,            # api.login return (an event on success, None on refusal)
 ):
     """Build a MagicMock coordinator matching the new ws_trace-aligned service logic."""
     coord = MagicMock()
@@ -181,7 +189,7 @@ def _build_coordinator(
     # The session's own contact lookups are the _resolve_contact fallback
     # (not normally hit when coordinator.get_contact_by_prefix resolves first).
     coord.api = _FakeSession(
-        {_ET.PATH_RESPONSE: path_response_event, _ET.TRACE_DATA: trace_event},
+        {_ET.PATH_RESPONSE: path_response_event, _ET.TRACE_DATA: trace_event, _ET.LOGIN_SUCCESS: login_event},
         commands=commands,
         contacts=contacts_dict or {},
         connected=connected,
@@ -217,6 +225,7 @@ async def _setup_and_get_handlers(coordinator):
         "get_contacts": "async_get_contacts_service",
         "get_channels": "async_get_channels_service",
         "trace": "async_trace_service",
+        "login": "async_login_service",
     }
     for short, fn in aliases.items():
         if fn in registered:
@@ -773,3 +782,182 @@ async def test_trace_not_connected_returns_structured_error():
 
     response = await handler(_call({ATTR_PUBKEY_PREFIX: "abcdef"}))
     assert response == {"trace": None, "error": "not_connected"}
+
+
+# ─── login ──────────────────────────────────────────────────────────────
+def _room_server_contact(pk: str, *, added: bool = True) -> dict:
+    return {
+        "adv_name": "Town Square",
+        "public_key": pk,
+        "type": 3,
+        "out_path_len": 0,
+        "out_path": "",
+        "added_to_node": added,
+        "pubkey_prefix": pk[:12],
+    }
+
+
+@pytest.mark.asyncio
+async def test_login_success_returns_contact_summary():
+    """A successful login reports success plus the contact's identity."""
+    pk = "cafebabe" + "1" * 56
+    contact = _room_server_contact(pk)
+    coord = _build_coordinator(
+        contacts_dict={pk: contact},
+        login_event=_Event(_ET.LOGIN_SUCCESS, {}),
+    )
+    _, regs = await _setup_and_get_handlers(coord)
+    handler, kwargs = regs["login"]
+    assert "supports_response" in kwargs
+
+    response = await handler(_call({ATTR_PUBKEY_PREFIX: "cafebabe"}))
+
+    assert response["success"] is True
+    assert response["contact"]["adv_name"] == "Town Square"
+    assert response["contact"]["type"] == 3
+    assert response["contact"]["node_type_str"] == "Room Server"
+    assert response["contact"]["pubkey_prefix"] == pk[:12]
+
+
+@pytest.mark.asyncio
+async def test_login_refused_returns_login_failed():
+    """A silent or refused login (api.login -> None) reports login_failed."""
+    pk = "deadbeef" + "2" * 56
+    coord = _build_coordinator(contacts_dict={pk: _room_server_contact(pk)})
+    _, regs = await _setup_and_get_handlers(coord)
+    handler, _ = regs["login"]
+
+    response = await handler(_call({ATTR_PUBKEY_PREFIX: "deadbeef"}))
+
+    assert response["success"] is False
+    assert response["reason"] == "login_failed"
+    assert response["contact"]["type"] == 3
+
+
+@pytest.mark.asyncio
+async def test_login_discovered_contact_is_refused():
+    """The firmware can only log in to a contact saved to the node."""
+    pk = "12345678" + "3" * 56
+    coord = _build_coordinator(
+        contacts_dict={pk: _room_server_contact(pk, added=False)},
+        login_event=_Event(_ET.LOGIN_SUCCESS, {}),
+    )
+    _, regs = await _setup_and_get_handlers(coord)
+    handler, _ = regs["login"]
+
+    response = await handler(_call({ATTR_PUBKEY_PREFIX: "12345678"}))
+
+    assert response["success"] is False
+    assert response["reason"] == "contact_not_on_device"
+
+
+@pytest.mark.asyncio
+async def test_login_unknown_contact_returns_contact_not_found():
+    """No contact matches the prefix → contact_not_found."""
+    coord = _build_coordinator(contacts_dict={})
+    _, regs = await _setup_and_get_handlers(coord)
+    handler, _ = regs["login"]
+
+    response = await handler(_call({ATTR_PUBKEY_PREFIX: "abcdef"}))
+
+    assert response == {"success": False, "reason": "contact_not_found"}
+
+
+@pytest.mark.asyncio
+async def test_login_not_connected_returns_structured_error():
+    """api.connected=False → not_connected error."""
+    coord = _build_coordinator(contacts_dict={}, connected=False)
+    _, regs = await _setup_and_get_handlers(coord)
+    handler, _ = regs["login"]
+
+    response = await handler(_call({ATTR_PUBKEY_PREFIX: "abcdef"}))
+
+    assert response == {"success": False, "reason": "not_connected"}
+
+
+@pytest.mark.asyncio
+async def test_login_reports_the_granted_room_role():
+    """The login reply's acl_permissions is mapped to a role the caller can check."""
+    pk = "a1b2c3d4" + "4" * 56
+    coord = _build_coordinator(
+        contacts_dict={pk: _room_server_contact(pk)},
+        login_event=_Event(_ET.LOGIN_SUCCESS, {"acl_permissions": 2, "permissions": 0}),
+    )
+    _, regs = await _setup_and_get_handlers(coord)
+    handler, _ = regs["login"]
+
+    response = await handler(_call({ATTR_PUBKEY_PREFIX: "a1b2c3d4"}))
+
+    assert response["success"] is True
+    assert response["acl_permissions"] == 2
+    assert response["role"] == "read_write"
+    assert response["permissions"] == 0
+
+
+@pytest.mark.asyncio
+async def test_login_reports_a_guest_role():
+    """A guest login succeeds but carries a role that cannot post."""
+    pk = "b1c2d3e4" + "5" * 56
+    coord = _build_coordinator(
+        contacts_dict={pk: _room_server_contact(pk)},
+        login_event=_Event(_ET.LOGIN_SUCCESS, {"acl_permissions": 0}),
+    )
+    _, regs = await _setup_and_get_handlers(coord)
+    handler, _ = regs["login"]
+
+    response = await handler(_call({ATTR_PUBKEY_PREFIX: "b1c2d3e4"}))
+
+    assert response["success"] is True
+    assert response["role"] == "guest"
+
+
+@pytest.mark.asyncio
+async def test_login_without_acl_permissions_omits_the_role():
+    """Older firmware sends no acl_permissions; the response simply omits role."""
+    pk = "c1d2e3f4" + "6" * 56
+    coord = _build_coordinator(
+        contacts_dict={pk: _room_server_contact(pk)},
+        login_event=_Event(_ET.LOGIN_SUCCESS, {}),
+    )
+    _, regs = await _setup_and_get_handlers(coord)
+    handler, _ = regs["login"]
+
+    response = await handler(_call({ATTR_PUBKEY_PREFIX: "c1d2e3f4"}))
+
+    assert response["success"] is True
+    assert "role" not in response
+    assert "acl_permissions" not in response
+
+
+@pytest.mark.asyncio
+async def test_login_reuses_the_stored_tracked_password():
+    """A tracked node's stored password is used when the caller passes none."""
+    pk = "d2e3f4a5" + "7" * 56
+    coord = _build_coordinator(
+        contacts_dict={pk: _room_server_contact(pk)},
+        login_event=_Event(_ET.LOGIN_SUCCESS, {}),
+    )
+    coord._tracked_repeaters = [{"pubkey_prefix": pk[:12], "password": "roompass"}]
+    _, regs = await _setup_and_get_handlers(coord)
+    handler, _ = regs["login"]
+
+    await handler(_call({ATTR_PUBKEY_PREFIX: "d2e3f4a5"}))
+
+    assert coord.api.login_calls[-1][1] == "roompass"
+
+
+@pytest.mark.asyncio
+async def test_login_explicit_password_overrides_the_stored_one():
+    """An explicit password in the call wins over the stored record."""
+    pk = "e3f4a5b6" + "8" * 56
+    coord = _build_coordinator(
+        contacts_dict={pk: _room_server_contact(pk)},
+        login_event=_Event(_ET.LOGIN_SUCCESS, {}),
+    )
+    coord._tracked_repeaters = [{"pubkey_prefix": pk[:12], "password": "roompass"}]
+    _, regs = await _setup_and_get_handlers(coord)
+    handler, _ = regs["login"]
+
+    await handler(_call({ATTR_PUBKEY_PREFIX: "e3f4a5b6", "password": "explicit"}))
+
+    assert coord.api.login_calls[-1][1] == "explicit"

@@ -500,6 +500,54 @@ REPEATER_SENSORS = [
 ]
 
 
+# Room server post counters. The room server's status frame carries these in
+# place of the repeater's rx-airtime and receive-error counters, so they only
+# exist for a tracked node of contact type 3.
+ROOM_SERVER_SENSORS = [
+    SensorEntityDescription(
+        key="n_posted",
+        state_class=SensorStateClass.TOTAL_INCREASING,
+        icon="mdi:message-text-outline",
+    ),
+    SensorEntityDescription(
+        key="n_post_push",
+        state_class=SensorStateClass.TOTAL_INCREASING,
+        icon="mdi:message-arrow-right-outline",
+    ),
+]
+
+
+# A room server's status frame carries no rx-airtime or receive-error
+# counters, so the repeater sensors derived from them would read "unknown"
+# forever. Skip them when the tracked node is a room server.
+_ROOM_SERVER_UNSUPPORTED_KEYS = frozenset(
+    {"rx_airtime", "recv_errors", "rx_airtime_utilization", "recv_errors_rate"}
+)
+
+
+def _tracked_node_type(coordinator, node_config: dict) -> int | None:
+    """The advertised node type of a tracked node, or None when unknown.
+
+    Newer tracked-node records store the contact type. Records saved before
+    that used only a pubkey prefix, so fall back to the companion's contact
+    list when it can answer.
+    """
+    node_type = node_config.get("type")
+    if isinstance(node_type, int):
+        return node_type
+    prefix = node_config.get("pubkey_prefix")
+    getter = getattr(coordinator, "get_contact_by_prefix", None)
+    if prefix and callable(getter):
+        try:
+            contact = getter(prefix)
+        except Exception:  # noqa: BLE001 - a lookup failure must not block setup
+            return None
+        if isinstance(contact, dict):
+            value = contact.get("type")
+            return value if isinstance(value, int) else None
+    return None
+
+
 def build_neighbor_count_sensors(coordinator, repeater: dict) -> list[SensorEntity]:
     """Build a repeater's neighbour counter, or nothing when the toggle is off.
 
@@ -531,19 +579,45 @@ def build_node_sensors(
     """
     entities: list[SensorEntity] = []
 
+    # Resolve the advertised node type once. Tracked-node records saved before
+    # the type was stored are resolved from the contact list, and the resolved
+    # copy is passed to every sensor so the device name and model can say
+    # "Room Server" rather than "Repeater".
+    contact_type = _tracked_node_type(coordinator, node_config)
+    sensor_config = (
+        node_config if contact_type is None else {**node_config, "type": contact_type}
+    )
+
     if node_type == "repeater":
         for description in REPEATER_SENSORS:
+            if contact_type == 3 and description.key in _ROOM_SERVER_UNSUPPORTED_KEYS:
+                continue
             try:
                 entities.append(
-                    MeshCoreRepeaterSensor(coordinator, description, node_config)
+                    MeshCoreRepeaterSensor(coordinator, description, sensor_config)
                 )
             except Exception as ex:
                 _LOGGER.error(f"Error creating repeater sensor {description.key}: {ex}")
 
+        # A room server's status frame replaces the rx-airtime/error counters
+        # with post counters, so these entities are only meaningful there.
+        if contact_type == 3:
+            for description in ROOM_SERVER_SENSORS:
+                try:
+                    entities.append(
+                        MeshCoreRepeaterSensor(coordinator, description, sensor_config)
+                    )
+                except Exception as ex:
+                    _LOGGER.error(
+                        f"Error creating room server sensor {description.key}: {ex}"
+                    )
+
     for path_description in PATH_SENSORS:
         try:
             entities.append(
-                MeshCorePathSensor(coordinator, path_description, node_config, node_type)
+                MeshCorePathSensor(
+                    coordinator, path_description, sensor_config, node_type
+                )
             )
         except Exception as ex:
             _LOGGER.error(
@@ -555,7 +629,7 @@ def build_node_sensors(
         try:
             entities.append(
                 MeshCoreReliabilitySensor(
-                    coordinator, reliability_description, node_config, node_type
+                    coordinator, reliability_description, sensor_config, node_type
                 )
             )
         except Exception as ex:
@@ -565,7 +639,7 @@ def build_node_sensors(
             )
 
     if node_type == "repeater":
-        entities.extend(build_neighbor_count_sensors(coordinator, node_config))
+        entities.extend(build_neighbor_count_sensors(coordinator, sensor_config))
 
     return entities
 
@@ -1646,8 +1720,14 @@ class MeshCoreRepeaterSensor(CoordinatorEntity, SensorEntity):
 
         # Set friendly name
 
-        # Build device name with pubkey
-        device_name = f"MeshCore Repeater: {self.repeater_name} ({self.public_key_short})"
+        # Build device name with pubkey. A room server is tracked through the
+        # same repeater pipeline, so its type 3 turns the label and model into
+        # "Room Server" while the identifier (and therefore every entity_id)
+        # stays unchanged.
+        self.is_room_server = repeater.get("type") == 3
+        kind = "Room Server" if self.is_room_server else "Repeater"
+        model = "Mesh Room Server" if self.is_room_server else "Mesh Repeater"
+        device_name = f"MeshCore {kind}: {self.repeater_name} ({self.public_key_short})"
 
         # Set unique ID
         self._attr_unique_id = f"{self.device_id}_{description.key}_{self.public_key_short}"
@@ -1665,7 +1745,7 @@ class MeshCoreRepeaterSensor(CoordinatorEntity, SensorEntity):
             "identifiers": {(DOMAIN, self.device_id)},
             "name": device_name,
             "manufacturer": "MeshCore",
-            "model": "Mesh Repeater",
+            "model": model,
             "sw_version": coordinator.repeater_firmware(self.public_key),
             **via_companion(coordinator.hass, coordinator.config_entry.entry_id),
         }

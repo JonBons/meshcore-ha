@@ -29,6 +29,7 @@ from .const import (
     ATTR_RECORD_TO_CONSOLE,
     ATTR_SCOPE,
     ATTR_TRUNCATE,
+    CONF_REPEATER_PASSWORD,
     CONTACT_SUFFIX,
     DOMAIN,
     ENTITY_DOMAIN_BINARY_SENSOR,
@@ -45,6 +46,7 @@ from .const import (
     SERVICE_GET_CHANNELS,
     SERVICE_GET_CONTACTS,
     SERVICE_GET_DISCOVERED_CONTACT,
+    SERVICE_LOGIN,
     SERVICE_MESSAGE_SCRIPT,
     SERVICE_REMOVE_DISCOVERED_CONTACT,
     SERVICE_REMOVE_SELECTED_CONTACT,
@@ -389,6 +391,45 @@ def _ensure_contact_compat(contact: dict) -> dict:
         else:
             contact["out_path_hash_mode"] = 0
     return contact
+
+
+def _contact_summary(contact: dict) -> dict:
+    """Small, non-secret contact identity for structured service replies."""
+    public_key = str(contact.get("public_key") or "")
+    node_type = contact.get("type")
+    return {
+        "pubkey_prefix": contact.get("pubkey_prefix") or public_key[:12],
+        "adv_name": contact.get("adv_name"),
+        "type": node_type,
+        "node_type_str": {
+            1: "Client",
+            2: "Repeater",
+            3: "Room Server",
+            4: "Sensor",
+        }.get(node_type),
+    }
+
+
+def _tracked_node_password(coordinator: Any, pubkey_prefix: str) -> str:
+    """The password stored for a tracked node, or "" when none is configured.
+
+    A room server tracked as a repeater keeps its password in the entry
+    settings. The manual login reuses it when the caller passes none, so a
+    Sync room call does not replace an authenticated connection with an
+    empty-password login.
+    """
+    records = getattr(coordinator, "_tracked_repeaters", None)
+    if not isinstance(records, (list, tuple)):
+        return ""
+    for cfg in records:
+        stored = cfg.get("pubkey_prefix", "")
+        if stored and (
+            pubkey_prefix.startswith(stored) or stored.startswith(pubkey_prefix)
+        ):
+            password = cfg.get(CONF_REPEATER_PASSWORD)
+            if isinstance(password, str) and password:
+                return password
+    return ""
 
 
 def _resolve_contact(arg: str, command_name: str, api: Any, coordinator: Any) -> Any:
@@ -2231,6 +2272,113 @@ async def async_setup_services(hass: HomeAssistant) -> None:
         supports_response=SupportsResponse.ONLY,
     )
 
+    async def async_login_service(call: ServiceCall) -> dict:
+        """Log in to a remote node, most usefully a room server.
+
+        A room server only pushes its stored posts to clients that have logged
+        in. The login carries the sync timestamp the companion keeps for that
+        contact, so the room replays everything posted since the last sync and
+        then pushes new posts as they arrive. Logging in to a repeater or sensor
+        node refreshes its authenticated status reads.
+
+        Returns a structured result and does not raise for a refused, rejected
+        or timed-out login. The governed traffic policy still raises when its
+        login lane is empty, like every other metered service call.
+
+        On success the response also reports the role the node granted
+        (``role``, from ``acl_permissions``) when the firmware sends it. For a
+        room server, ``read_write`` and ``admin`` may post, while ``guest`` and
+        ``read_only`` may only read.
+
+        ``password`` is optional and only needed for a node that is not already
+        in your access control list. Avoid passing it when an ACL entry or the
+        guest password will do, because service call data can be recorded in
+        Home Assistant's logbook and diagnostics.
+        """
+        pubkey_prefix = str(call.data[ATTR_PUBKEY_PREFIX])
+        password = str(call.data.get("password") or "")
+
+        coordinator = _resolve_coordinator(call)
+        if coordinator is None:
+            return {"success": False, "reason": "no_coordinator"}
+
+        api = coordinator.api
+        if not api or not api.connected:
+            return {"success": False, "reason": "not_connected"}
+
+        # Prefer coordinator.get_contact_by_prefix (searches added +
+        # discovered), fall back to the SDK lookup used elsewhere. This keeps
+        # the failure modes aligned with the trace service.
+        contact = None
+        get_by_prefix = getattr(coordinator, "get_contact_by_prefix", None)
+        if callable(get_by_prefix):
+            contact = get_by_prefix(pubkey_prefix) or None
+        if not contact:
+            contact = _resolve_contact(pubkey_prefix, "login", api, coordinator)
+        if not contact:
+            return {"success": False, "reason": "contact_not_found"}
+
+        # The firmware logs in against its own contact table; a discovered-only
+        # contact cannot be logged in to.
+        if not contact.get("added_to_node"):
+            return {
+                "success": False,
+                "reason": "contact_not_on_device",
+                "contact": _contact_summary(contact),
+            }
+
+        summary = _contact_summary(contact)
+        # A tracked node stores its password in the entry settings. Reuse it
+        # when the caller passes none (e.g. the chat panel's Sync room), so an
+        # authenticated connection is not downgraded to an empty login.
+        if not password:
+            password = _tracked_node_password(
+                coordinator, contact.get("pubkey_prefix") or pubkey_prefix
+            )
+        coordinator.require_mesh_budget(classify_lane(OP_LOGIN, contact), contact)
+
+        try:
+            result = await api.login(contact, password)
+        except Exception as ex:  # noqa: BLE001 - report, do not kill the call
+            _LOGGER.error("login: request failed for %s: %s", pubkey_prefix, ex)
+            return {"success": False, "reason": "request_failed", "contact": summary}
+
+        if result is None:
+            return {"success": False, "reason": "login_failed", "contact": summary}
+
+        # A room server reports the role it granted in its login reply. That
+        # tells the caller whether this companion may post (read-write or
+        # admin) or only read (guest or read-only). Older firmware may omit it.
+        payload = getattr(result, "payload", None)
+        if not isinstance(payload, dict):
+            payload = {}
+        acl_permissions = payload.get("acl_permissions")
+        response: dict[str, Any] = {"success": True, "contact": summary}
+        if isinstance(acl_permissions, int):
+            response["acl_permissions"] = acl_permissions
+            response["role"] = {
+                0: "guest",
+                1: "read_only",
+                2: "read_write",
+                3: "admin",
+            }.get(acl_permissions & 0x03)
+        legacy_permissions = payload.get("permissions")
+        if isinstance(legacy_permissions, int):
+            response["permissions"] = legacy_permissions
+        return response
+
+    hass.services.async_register(
+        DOMAIN,
+        SERVICE_LOGIN,
+        async_login_service,
+        schema=vol.Schema({
+            vol.Required(ATTR_PUBKEY_PREFIX): cv.string,
+            vol.Optional(ATTR_ENTRY_ID): cv.string,
+            vol.Optional("password", default=""): cv.string,
+        }),
+        supports_response=SupportsResponse.ONLY,
+    )
+
 
 async def async_unload_services(hass: HomeAssistant) -> None:
     """Unload MeshCore services."""
@@ -2278,6 +2426,9 @@ async def async_unload_services(hass: HomeAssistant) -> None:
 
     if hass.services.has_service(DOMAIN, SERVICE_TRACE):
         hass.services.async_remove(DOMAIN, SERVICE_TRACE)
+
+    if hass.services.has_service(DOMAIN, SERVICE_LOGIN):
+        hass.services.async_remove(DOMAIN, SERVICE_LOGIN)
 
 
 def create_service_call(

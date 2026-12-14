@@ -84,11 +84,15 @@ class MeshCommands:
     ) -> Event | None:
         """Ask a remote node for its status frame."""
         commands = self._commands()
+        # A 52-byte status frame is either a room server or a pre-n_recv_errors
+        # repeater. Pass the contact type so the SDK parses the right layout.
+        node_type = contact.get("type") if isinstance(contact, dict) else None
         _sent, answer = await self._mesh_request(
             partial(
                 commands.send_binary_req,
                 contact,
                 BinaryReqType.STATUS,
+                context={"node_type": node_type},
                 timeout=timeout or 0,
                 min_timeout=min_timeout,
             ),

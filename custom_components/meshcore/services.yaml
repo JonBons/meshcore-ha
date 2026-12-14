@@ -349,3 +349,40 @@ clear_discovered_contacts:
       example: "abc123def456"
       selector:
         text:
+
+login:
+  name: Log in to a remote node
+  description: >-
+    Log in to a repeater, room server or sensor node. Logging in to a room server
+    also syncs its stored posts: the companion replays everything posted since
+    its last sync, then new posts arrive as messages as they are posted. Logging
+    in to a repeater or sensor node refreshes its authenticated status reads.
+    Returns success, a reason when the login was refused, and the contact's
+    name, key prefix and type.
+  fields:
+    pubkey_prefix:
+      name: Public Key Prefix
+      description: The public key prefix of the contact to log in to. Use 6 or more characters so that only one contact matches. The contact must be saved to the node.
+      required: true
+      example: "def456"
+      selector:
+        text:
+    password:
+      name: Password
+      description: >-
+        The node's password. Leave it empty when the node already allows this
+        companion by its access control list, or when the node is a tracked
+        repeater with a stored password (that password is reused). Prefer an
+        ACL entry over a password in service calls, whose data Home Assistant
+        may record.
+      required: false
+      example: "secret"
+      selector:
+        text:
+    entry_id:
+      name: Config Entry ID
+      description: The entry ID of the companion to use. If you have more than one MeshCore entry, always set it. Without it, some actions use the first entry and others refuse the call.
+      required: false
+      example: "abc123def456"
+      selector:
+        text:

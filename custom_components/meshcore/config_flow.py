@@ -865,6 +865,9 @@ class OptionsFlowHandler(config_entries.OptionsFlow):
         self.repeater_subscriptions.append({
             "name": repeater_name,
             "pubkey_prefix": pubkey_prefix,
+            # Advertised node type (3 = room server). Older records lack it and
+            # are resolved from the contact list at setup.
+            "type": contact.get("type"),
             CONF_REPEATER_PASSWORD: password,
             CONF_REPEATER_TELEMETRY_ENABLED: telemetry_enabled,
             CONF_REPEATER_NEIGHBORS_ENABLED: neighbors_enabled,

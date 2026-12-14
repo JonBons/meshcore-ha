@@ -45,6 +45,7 @@ SERVICE_GET_CONTACTS: Final = "get_contacts"
 SERVICE_GET_DISCOVERED_CONTACT: Final = "get_discovered_contact"
 SERVICE_GET_CHANNELS: Final = "get_channels"
 SERVICE_TRACE: Final = "trace"
+SERVICE_LOGIN: Final = "login"
 
 # Select entity placeholders
 SELECT_NO_CONTACTS: Final = "Select a contact..."
